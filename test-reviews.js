@@ -174,7 +174,7 @@ test('reviews fetch one page through dynamic metadata and keep API keys only in 
   const { client, calls } = mockClient();
   const out = await fetchReviews(context({ ignoreRobotsText: true }), client);
   assert.equal(out.status, 'ok');
-  assert.equal(out.experimental, true);
+  assert.equal(Object.hasOwn(out, 'experimental'), false);
   assert.equal(out.listingUrl, 'https://www.airbnb.co.uk/rooms/1765966961853129231');
   assert.equal(out.nextOffset, 2);
   assert.equal(calls.length, 4);

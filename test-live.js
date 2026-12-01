@@ -57,3 +57,42 @@ test('live listing URL returns useful public details over MCP', { timeout: 45000
     await client.close();
   }
 });
+
+test('live reviews return bounded distinct pages over MCP', { timeout: 90000 }, async t => {
+  const client = new Client({ name: 'ci-live-reviews', version: '1.0.0' }, { capabilities: {} });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('./dist/index.js', import.meta.url)), '--ignore-robots-txt'],
+    stderr: 'pipe',
+  });
+  let serverLog = '';
+  try {
+    await client.connect(transport);
+    transport.stderr?.on('data', chunk => { serverLog = (serverLog + chunk).slice(-8000); });
+    async function page(offset) {
+      const result = await client.callTool({
+        name: 'airbnb_listing_reviews',
+        arguments: { id: '38688572', limit: 2, offset, sortingPreference: 'MOST_RECENT' },
+      });
+      assert.equal(result.isError, false, JSON.stringify(result));
+      return JSON.parse(result.content.find(item => item.type === 'text').text);
+    }
+    const first = await page(0);
+    assert.equal(first.status, 'ok');
+    assert.equal(first.listingId, '38688572');
+    assert.equal(first.returned, 2);
+    assert.equal(first.nextOffset, 2);
+    assert.equal(Object.hasOwn(first, 'experimental'), false);
+    const second = await page(first.nextOffset);
+    assert.equal(second.status, 'ok');
+    assert.equal(second.returned, 2);
+    assert.equal(second.nextOffset, 4);
+    const firstIds = new Set(first.reviews.map(review => review.id));
+    assert.ok(second.reviews.every(review => review.id && !firstIds.has(review.id)), 'Review pages overlap');
+  } catch (error) {
+    t.diagnostic(serverLog || 'No MCP server diagnostics captured.');
+    throw error;
+  } finally {
+    await client.close();
+  }
+});

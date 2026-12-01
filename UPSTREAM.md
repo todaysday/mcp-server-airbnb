@@ -39,7 +39,7 @@ Travis's source integrates work associated with upstream PRs #32, #35, #36, #37,
 
 | Source or change | Decision |
 | --- | --- |
-| Cirilus pinned review operation | Replaced with the dynamic discovery path above; regional origin follows the listing page. Review text retrieval is experimental until verified against a live provider response. |
+| Cirilus pinned review operation | Replaced with the dynamic discovery path above; regional origin follows the listing page. Live retrieval was verified on 2026-12-02. |
 | FabioFleitas fetch-all and fixed API metadata | Replaced by one page per call, bounded input and a shared deadline. API keys are neither logged nor returned. |
 | elSam22 whole-search caching | Excluded to avoid stale prices, availability and request-context mismatches. Only geocoding is cached. |
 | Blanket retries and permissive robots fallback | Replaced by bounded handling. 403/access challenges stop; unavailable robots rules are errors unless the user explicitly opts out. |
@@ -49,4 +49,4 @@ Travis's source integrates work associated with upstream PRs #32, #35, #36, #37,
 
 `npm test` and `npm run test:offline` exercise deterministic fixtures and mocked full MCP calls. `npm run test:live` makes an explicit real dated-listing request. Fixtures prove parser and integration behavior for their captured shapes, not ongoing access to Airbnb from every host.
 
-The combined output includes public review aggregates and cancellation summaries where available. The optional experimental reviews tool retrieves one page of public review text. It does not automatically retrieve an exhaustive history, private host data, a full calendar or a reservation action. Live reviews could not be verified from the build environment; the dynamic discovery path is source-backed and covered by deterministic fixtures.
+The combined output includes public review aggregates and cancellation summaries where available. The reviews tool retrieves one page of public review text. It does not automatically retrieve an exhaustive history, private host data, a full calendar or a reservation action. The dynamic discovery path is covered by deterministic fixtures and live checks; provider changes may still cause explicit errors.

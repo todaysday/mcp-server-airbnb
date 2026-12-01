@@ -17,7 +17,7 @@ Recorded **2026-12-02 (Asia/Manila)** for the community integration, package ver
 | Production dependency audit | `npm audit --omit=dev` reported **0 vulnerabilities** at this check. |
 | Whitespace validation | `git diff --check` passed. |
 | Live dated-listing smoke test | **Not successful:** DNS lookup for `www.airbnb.com` failed with `getaddrinfo EAI_AGAIN` before any provider response. Live prices/availability were not verified from this environment. |
-| Live public reviews | Not verified. The dynamic discovery path is source-backed and tested with explicitly synthetic fixtures; the tool remains experimental. |
+| Live public reviews | Verified on 2026-12-02 from the deployment host for three listings in Bangkok and Paris, including two pages, both rating orders, best-quality sorting, keyword and category filters, empty results and invalid input. |
 | Docker image build | Not run: Docker CLI/engine unavailable in this environment. Packaging and configuration were reviewed; HTTP itself was exercised locally. |
 
 ## What the offline checks cover

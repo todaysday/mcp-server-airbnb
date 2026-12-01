@@ -148,7 +148,7 @@ The result includes `listingUrl`, `listingId`, `retrievedAt`, a structured `list
 
 A request with paired dates performs a separate dated quote lookup. Inspect `listing.booking.quoteStatus`, `datesVerified`, `available`, `requestedCheckin`, `requestedCheckout`, and `pricing`. Failed or unverified lookups remain unknown; they do not mean that the listing is unavailable. Descriptive cancellation options on the page may differ from the exact terms of a dated reservation.
 
-### `airbnb_listing_reviews` — experimental
+### `airbnb_listing_reviews`
 
 Fetches **one page** of public reviews. Supply `id` or a supported listing URL. Options are `limit` (1–24, default 10), `offset` (0–10000, default 0), `sortingPreference` (`MOST_RECENT`, `BEST_QUALITY`, `RATING_ASC`, `RATING_DESC`), optional `query`/`tagName`, and `ignoreRobotsText`.
 
@@ -163,7 +163,7 @@ Fetches **one page** of public reviews. Supply `id` or a supported listing URL. 
 
 Returns review text, rating, creation date, language, reviewer name and host response when supplied, plus total/continuation information and source limitations. Use `nextOffset` for a subsequent explicit call. Review dates are publication dates; they do not confirm future stay availability. Unknown totals remain unknown.
 
-The request derives current public client metadata from the listing and two narrowly selected versioned Airbnb assets. It has one overall deadline and never falls back to an old pinned API key or operation hash. Metadata changes, robots restrictions and network errors produce explicit failure results. Live review retrieval could not be verified from the build environment, so this tool is marked experimental. It does not automatically download an entire review history.
+The request derives current public client metadata from the listing and two narrowly selected versioned Airbnb assets. It has one overall deadline and never falls back to an old pinned API key or operation hash. Metadata changes, robots restrictions and network errors produce explicit failure results. Live retrieval was verified on 2026-12-02 for listings in Bangkok and Paris, including pagination, sorting and filtering. It does not automatically download an entire review history.
 
 ### `airbnb_list_amenities`
 
@@ -208,7 +208,7 @@ npm run pack              # Build an MCP bundle when the MCPB packer is availabl
 
 The offline suite covers price/date/currency consistency, pagination, filters, partial stays, extraction, ID matching, regional robots and redirects, deadlines/retries, and full MCP requests with a test-only network fixture. The default suite does not depend on live Airbnb availability. GitHub Actions runs offline checks on Node 22 and 24; live checks are manually requested.
 
-Live success depends on Airbnb's current public page structure, network access, robots policy and provider responses. Passing fixture tests does not establish that every deployment can retrieve a live quote. Available review aggregates are retained in listing details; the experimental reviews tool fetches only an explicitly requested page of text.
+Live success depends on Airbnb's current public page structure, network access, robots policy and provider responses. Passing fixture tests does not establish that every deployment can retrieve a live quote. Available review aggregates are retained in listing details; the reviews tool fetches only an explicitly requested page of text.
 
 ## Attribution and license
 

@@ -16,7 +16,7 @@ const CDN_ROOT = "https://a0.muscache.com/airbnb/static/packages/web/";
 
 export const AIRBNB_LISTING_REVIEWS_TOOL: Tool = {
   name: "airbnb_listing_reviews",
-  description: "Experimental: read one bounded page of public Airbnb guest reviews, including rating, publication date, comments and host response. Use nextOffset to continue with the same filters. Supports literal keyword search and Airbnb review-category tags; these do not expand synonyms. Dates in a listing URL do not filter reviews by stay dates. The website's review endpoint can change.",
+  description: "Read one bounded page of public Airbnb guest reviews, including rating, publication date, comments and host response. Use nextOffset to continue with the same filters. Supports literal keyword search and Airbnb review-category tags; these do not expand synonyms. Dates in a listing URL do not filter reviews by stay dates. The website's review endpoint can change.",
   inputSchema: {
     type: "object",
     properties: {
@@ -222,7 +222,7 @@ const operationCache = new Map<string, { assetUrl: string; hash: string }>();
 export async function fetchReviews(context: ReviewContext, client: ReviewsClient, options: { timeoutMs?: number } = {}) {
   let listingUrl = context.listingUrl.href;
   const base = () => ({
-    source: "airbnb_public_reviews", experimental: true, listingId: context.id, listingUrl,
+    source: "airbnb_public_reviews", listingId: context.id, listingUrl,
     retrievedAt: new Date().toISOString(), offset: context.offset, limit: context.limit,
     sortingPreference: context.sortingPreference, query: context.query ?? null, tagName: context.tagName ?? null
   });

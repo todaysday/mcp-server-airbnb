@@ -60,6 +60,16 @@ test('available quote uses the exact total, fee-inclusive rate and cancellation 
   assert.ok(!JSON.stringify(quote).includes('traceId'));
 });
 
+test('property quotes use the same verified dates and pricing as standard quotes', () => {
+  const response = structuredClone(cases.available);
+  response.data.node.pdpPresentation.bookIt.__typename = 'PropertyBookIt';
+  const quote = parseDatedQuote(response, context, 'USD');
+  assert.equal(quote.quoteStatus, 'checked');
+  assert.equal(quote.datesVerified, true);
+  assert.equal(quote.available, true);
+  assert.equal(quote.pricing.stayTotal, 907.93);
+});
+
 test('unavailable dates and minimum stays remain explicit without inventing prices', () => {
   for (const [name, message] of [['unavailable', 'Those dates are not available'], ['minimumStay', 'Minimum stay is 10 nights']]) {
     const input = normalizeListingInput({ id: name === 'minimumStay' ? '1765966961853129231' : '53610715', checkin: '2027-01-15', checkout: '2027-01-18', adults: 2 });
@@ -120,7 +130,12 @@ test('fetcher discovers the current operation and never caches a quote', async (
   const calls = [];
   const fetchText = async (url, headers) => {
     calls.push({ url, headers });
-    return url.endsWith('.js') ? script : JSON.stringify(cases.available);
+    if (url.endsWith('.js')) return script;
+    const variables = JSON.parse(new URL(url).searchParams.get('variables'));
+    if (variables.includeGalleryBookItCalendarSheetFragment !== false) {
+      return JSON.stringify({ errors: [{ message: 'Missing required calendar fragment flag' }] });
+    }
+    return JSON.stringify(cases.available);
   };
   const first = await fetchDatedBooking(page('cache'), context, () => true, fetchText);
   const second = await fetchDatedBooking(page('cache'), context, () => true, fetchText);

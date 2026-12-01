@@ -1,5 +1,11 @@
 # Integration validation
 
+## Dated quote repair — 2026-12-02
+
+The current Airbnb operation requires the `includeGalleryBookItCalendarSheetFragment` boolean. The request now supplies it, and the parser handles both `StandardBookIt` and `PropertyBookIt` responses with the same date, availability and pricing checks. These types were observed in live responses; unknown types remain unsupported.
+
+The offline suite passed on Node 22 and Node 24. Live checks from the deployment host searched Bangkok and Paris for 2027-02-10 through 2027-02-12 and verified three dated quotes, including a `PropertyBookIt` listing, as checked with matching dates and quoted prices. This is a time-limited smoke test, not a guarantee for every listing or future Airbnb response.
+
 Recorded **2026-12-02 (Asia/Manila)** for the community integration, package version **0.4.0**. This record describes the local combined source submitted to the repository; later GitHub Actions results are separate evidence.
 
 | Check | Result |

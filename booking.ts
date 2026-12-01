@@ -53,6 +53,7 @@ export function quoteRequest(context: ListingContext, currency: string, hash: st
     includePdpMigrationBookItNavFragment: true,
     includePdpMigrationBookItSidebarFragment: true,
     includeGalleryBookItCtaFragment: true,
+    includeGalleryBookItCalendarSheetFragment: false,
     includeOverviewMerchandisingTipsFragment: true,
     includeStaysPdpPriceHeatmapFragment: false,
     priceHeatmapDateRange: dateRange,
@@ -125,7 +126,7 @@ export function parseDatedQuote(response: any, context: ListingContext, currency
     throw new Error("Airbnb returned a quote for a different listing");
   }
   const book = node?.pdpPresentation?.bookIt;
-  if (book?.__typename !== "StandardBookIt" || typeof book.availability?.isAvailable !== "boolean") {
+  if (!["StandardBookIt", "PropertyBookIt"].includes(book?.__typename) || typeof book.availability?.isAvailable !== "boolean") {
     throw new Error("Airbnb did not return a supported dated availability response");
   }
   if (!matchesDateLabel(book.selectedDates, context.checkin, context.checkout)) {

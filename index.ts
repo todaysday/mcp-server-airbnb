@@ -9,10 +9,8 @@ import {
   McpError,
   ErrorCode,
 } from "@modelcontextprotocol/sdk/types.js";
-import fetch from "node-fetch";
 import * as cheerio from "cheerio";
-import { cleanObject, flattenArraysInObject, pickBySchema, diagnoseJsonPath, findPdpPresentation, extractAmenities, extractHighlights, keyAmenityGroups } from "./util.js";
-import robotsParser from "robots-parser";
+import { cleanObject, flattenArraysInObject, pickBySchema, diagnoseJsonPath, findPdpPresentation, keyAmenityGroups, decodeListingId, extractPriceBreakdown, extractBadgeType } from "./util.js";
 import { AMENITIES, AMENITY_IDS } from "./amenities.js";
 import { BUILDING_TYPES, applyBuildingType, validateBuildingType } from "./building-types.js";
 import { extractRating, filterByRating, validateRatingOptions } from "./ratings.js";
@@ -23,6 +21,14 @@ import { dateNights, extractPricing, resolveCurrency } from "./pricing.js";
 import { describeAvailability, filterByAvailability, FLEXIBLE_DATE_FILTERS } from "./availability.js";
 import { normalizeListingInput, listingSections, extractListing } from "./listing.js";
 import { fetchDatedBooking } from "./booking.js";
+import { createAirbnbClient, AirbnbNetworkError } from "./network.js";
+import { startHttpServer } from "./http-server.js";
+import { createGeocoder } from "./geocoding.js";
+import { BOUNDING_BOX_PROPERTIES, EXTRA_SEARCH_FILTER_PROPERTIES, getExplicitBounds, validateSearchBase, applyExtraSearchFilters, applyAmenityFilters, describeAmenityMatch } from "./search-filters.js";
+import { compactSearchOutput } from "./search-output.js";
+import { extractSearchPhotos } from "./search-photos.js";
+import { AIRBNB_LISTING_REVIEWS_TOOL, normalizeReviewInput, fetchReviews } from "./reviews.js";
+import { recoverListingDetails, reviewAggregateSchema } from "./listing-recovery.js";
 import { discoverPartialStays as runPartialStayDiscovery, validatePartialOptions, DEFAULT_PARTIAL_SEARCHES, MAX_PARTIAL_SEARCHES } from "./partial-stays.js";
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -53,6 +59,13 @@ const AIRBNB_SEARCH_TOOL: Tool = {
       location: {
         type: "string",
         description: "Location to search for (city, state, etc.)"
+      },
+      ...BOUNDING_BOX_PROPERTIES,
+      ...EXTRA_SEARCH_FILTER_PROPERTIES,
+      compact: {
+        type: "boolean",
+        default: true,
+        description: "Return compact search cards (default true) while preserving numeric pricing, quote dates, availability, ratings, filter diagnostics and dated URLs. Use false to retain Airbnb's UI containers."
       },
       placeId: {
         type: "string",
@@ -90,19 +103,23 @@ const AIRBNB_SEARCH_TOOL: Tool = {
         description: "Maximum extra date-window searches (default 6, maximum 8). Longest shorter stays are tried first, with a 20-second discovery budget. Check partialStayDiscovery for search coverage. Requires discoverPartialStays."
       },
       adults: {
-        type: "number",
+        type: "integer",
+        minimum: 1,
         description: "Number of adults"
       },
       children: {
-        type: "number",
+        type: "integer",
+        minimum: 0,
         description: "Number of children"
       },
       infants: {
-        type: "number",
+        type: "integer",
+        minimum: 0,
         description: "Number of infants"
       },
       pets: {
-        type: "number",
+        type: "integer",
+        minimum: 0,
         description: "Number of pets"
       },
       minPrice: {
@@ -257,150 +274,9 @@ const AIRBNB_LIST_AMENITIES_TOOL: Tool = {
 const AIRBNB_TOOLS = [
   AIRBNB_SEARCH_TOOL,
   AIRBNB_LISTING_DETAILS_TOOL,
+  AIRBNB_LISTING_REVIEWS_TOOL,
   AIRBNB_LIST_AMENITIES_TOOL,
 ] as const;
-
-// Utility functions
-const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-const BASE_URL = "https://www.airbnb.com";
-
-// Geocode location using Photon (fast, no rate limits) with Nominatim fallback.
-// This bypasses Airbnb's broken server-side geocoding for non-US locations.
-// Photon doesn't rank by importance, so we fetch multiple results and prefer
-// cities/states/countries over hamlets/houses/POIs.
-const PHOTON_TYPE_PRIORITY: Record<string, number> = {
-  country: 1, state: 2, county: 3, city: 4, district: 5,
-  locality: 6, street: 7, house: 8, other: 9,
-};
-
-function pickBestPhotonFeature(features: any[]): any | null {
-  // Pick the feature with the highest-priority type (city > hamlet > house etc).
-  // Don't filter by extent here — the best match (e.g. Stockholm, Sweden) may
-  // lack an extent, and we'll fall back to Nominatim for the bbox.
-  if (!features || features.length === 0) return null;
-
-  return features.reduce((best: any, f: any) => {
-    const bestPri = PHOTON_TYPE_PRIORITY[best.properties?.type] ?? PHOTON_TYPE_PRIORITY.other;
-    const fPri = PHOTON_TYPE_PRIORITY[f.properties?.type] ?? PHOTON_TYPE_PRIORITY.other;
-    return fPri < bestPri ? f : best;
-  });
-}
-
-async function geocodeLocation(location: string): Promise<{
-  ne_lat: string; ne_lng: string; sw_lat: string; sw_lng: string;
-  displayName: string;
-} | null> {
-  let extent: number[] | null = null;
-  let displayName = location;
-
-  // Try Photon first — fast, no strict rate limits, OSM data.
-  try {
-    log('info', 'Geocoding location via Photon', { location });
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
-    const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(location)}&limit=5`;
-    let response;
-    try {
-      response = await fetch(url, {
-        headers: {
-          "User-Agent": `mcp-server-airbnb/${VERSION} (+https://github.com/openbnb-org/mcp-server-airbnb)`,
-          "Accept": "application/json",
-        },
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timeoutId);
-    }
-
-    if (response.ok) {
-      const data = await response.json() as any;
-      const feature = pickBestPhotonFeature(data?.features ?? []);
-      if (feature) {
-        if (feature.properties?.extent?.length === 4) {
-          extent = feature.properties.extent; // [west_lng, north_lat, east_lng, south_lat]
-        }
-        displayName = feature.properties?.name || location;
-        log('info', 'Photon selected feature', {
-          location,
-          type: feature.properties?.type,
-          name: feature.properties?.name,
-          country: feature.properties?.country,
-          hasExtent: !!extent,
-        });
-      }
-    }
-  } catch (error) {
-    log('warn', 'Photon geocoding failed', {
-      location,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-
-  // Fall back to Nominatim if Photon didn't return a bbox.
-  // Nominatim ranks by importance so it handles ambiguous names well.
-  // Nominatim usage policy requires an identifying User-Agent (not a browser UA).
-  // See https://operations.osmfoundation.org/policies/nominatim/
-  if (!extent) {
-    try {
-      log('info', 'Falling back to Nominatim for geocoding', { location });
-      const nomController = new AbortController();
-      const nomTimeout = setTimeout(() => nomController.abort(), 5000);
-      const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(location)}&format=json&limit=1`;
-      let nomResponse;
-      try {
-        nomResponse = await fetch(nomUrl, {
-          headers: {
-            "User-Agent": `mcp-server-airbnb/${VERSION} (+https://github.com/openbnb-org/mcp-server-airbnb)`,
-            "Accept": "application/json",
-          },
-          signal: nomController.signal,
-        });
-      } finally {
-        clearTimeout(nomTimeout);
-      }
-      if (nomResponse.ok) {
-        const nomResults = await nomResponse.json() as any[];
-        if (nomResults?.[0]?.boundingbox?.length === 4) {
-          const bb = nomResults[0].boundingbox; // [south_lat, north_lat, west_lng, east_lng]
-          extent = [parseFloat(bb[2]), parseFloat(bb[1]), parseFloat(bb[3]), parseFloat(bb[0])];
-          displayName = nomResults[0].display_name?.split(",")?.[0] || location;
-          log('info', 'Nominatim fallback succeeded', { location, extent });
-        }
-      }
-    } catch (nomError) {
-      log('warn', 'Nominatim fallback also failed', { location });
-    }
-  }
-
-  if (!extent || extent.length !== 4) {
-    log('warn', 'No bounding box from either geocoder', { location });
-    return null;
-  }
-
-  // Expand bounding box by 25% in each direction (minimum 0.1°, ~11km)
-  // to capture suburbs, beaches, and surrounding areas. OSM returns tight
-  // administrative boundaries (e.g., Paris = just the arrondissements,
-  // Pensacola = city limits without the beach on the barrier island).
-  const swLat = extent[3];
-  const neLat = extent[1];
-  const swLng = extent[0];
-  const neLng = extent[2];
-  const latPadding = Math.max((neLat - swLat) * 0.25, 0.1);
-  const lngPadding = Math.max((neLng - swLng) * 0.25, 0.1);
-
-  const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
-
-  const coords = {
-    sw_lat: clamp(swLat - latPadding, -90, 90).toFixed(7),
-    ne_lat: clamp(neLat + latPadding, -90, 90).toFixed(7),
-    sw_lng: clamp(swLng - lngPadding, -180, 180).toFixed(7),
-    ne_lng: clamp(neLng + lngPadding, -180, 180).toFixed(7),
-    displayName,
-  };
-
-  log('info', 'Geocoded successfully (with 25% padding)', { location, coords });
-  return coords;
-}
 
 // Airbnb's room categories are distinct from its numeric building-type IDs.
 const ROOM_TYPES: Record<string, string> = {
@@ -418,104 +294,26 @@ const IGNORE_ROBOTS_TXT = process.env.IGNORE_ROBOTS_TXT === "true" || process.ar
 // outbound calls can opt out by setting DISABLE_GEOCODING=true.
 const DISABLE_GEOCODING = process.env.DISABLE_GEOCODING === "true";
 
-const robotsErrorMessage = "This path is disallowed by Airbnb's robots.txt to this User-agent. You may or may not want to run the server with '--ignore-robots-txt' args"
-let robotsTxtContent = "";
+// All Airbnb requests share pacing, regional handoffs and robots policy.
+const airbnb = createAirbnbClient({
+  baseUrl: process.env.AIRBNB_BASE_URL,
+  ignoreRobotsTxt: IGNORE_ROBOTS_TXT,
+  minIntervalMs: process.env.AIRBNB_MIN_REQUEST_INTERVAL_MS === undefined ? undefined : Number(process.env.AIRBNB_MIN_REQUEST_INTERVAL_MS),
+  maxRetries: process.env.AIRBNB_MAX_RETRIES === undefined ? undefined : Number(process.env.AIRBNB_MAX_RETRIES),
+});
+const geocodeLocation = createGeocoder({ version: VERSION, log });
 
-// Enhanced robots.txt fetch with timeout and error handling
-async function fetchRobotsTxt() {
-  if (IGNORE_ROBOTS_TXT) {
-    log('info', 'Skipping robots.txt fetch (ignored by configuration)');
-    return;
+function findSearchResults(clientData: any): any {
+  for (const entry of clientData?.niobeClientData ?? []) {
+    const results = entry?.[1]?.data?.presentation?.staysSearch?.results;
+    if (Array.isArray(results?.searchResults)) return results;
   }
-
-  try {
-    log('info', 'Fetching robots.txt from Airbnb');
-    
-    // Add timeout to prevent hanging
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000); // 10 second timeout
-    
-    const response = await fetch(`${BASE_URL}/robots.txt`, {
-      headers: {
-        "User-Agent": USER_AGENT,
-      },
-      signal: controller.signal
-    });
-    
-    clearTimeout(timeoutId);
-    
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-    }
-    
-    robotsTxtContent = await response.text();
-    log('info', 'Successfully fetched robots.txt');
-  } catch (error) {
-    log('warn', 'Error fetching robots.txt, assuming all paths allowed', {
-      error: error instanceof Error ? error.message : String(error)
-    });
-    robotsTxtContent = ""; // Empty robots.txt means everything is allowed
-  }
-}
-
-function isPathAllowed(path: string): boolean {  
-  if (!robotsTxtContent) {
-    return true; // If we couldn't fetch robots.txt, assume allowed
-  }
-
-  try {
-    const robots = robotsParser(`${BASE_URL}/robots.txt`, robotsTxtContent);
-    const allowed = robots.isAllowed(path, USER_AGENT);
-    
-    if (!allowed) {
-      log('warn', 'Path disallowed by robots.txt', { path, userAgent: USER_AGENT });
-    }
-    
-    return allowed;
-  } catch (error) {
-    log('warn', 'Error parsing robots.txt, allowing path', {
-      path,
-      error: error instanceof Error ? error.message : String(error)
-    });
-    return true; // If parsing fails, be permissive
-  }
-}
-
-async function fetchHtmlWithUserAgent(url: string, timeout: number = 30000) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeout);
-  
-  try {
-    const response = await fetch(url, {
-      headers: {
-        "User-Agent": USER_AGENT,
-        "Accept-Language": "en-US,en;q=0.9",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Cache-Control": "no-cache",
-      },
-      signal: controller.signal
-    });
-    
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-    }
-    
-    return await response.text();
-  } catch (error) {
-    
-    if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error(`Request timeout after ${timeout}ms`);
-    }
-    
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  throw new Error("No staysSearch results array found in page data");
 }
 
 // API handlers
 async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs: number; includePartialStays?: boolean }): Promise<any> {
-  try { validatePartialOptions(params); validateBuildingType(params.buildingType); validateRatingOptions(params); validatePaginationOptions(params); validateSortOptions(params); validateTotalPriceOptions(params); }
+  try { validateSearchBase(params); validatePartialOptions(params); validateBuildingType(params.buildingType); validateRatingOptions(params); validatePaginationOptions(params); validateSortOptions(params); validateTotalPriceOptions(params); }
   catch (error) { throw new McpError(ErrorCode.InvalidParams, error instanceof Error ? error.message : String(error)); }
   const {
     location,
@@ -573,10 +371,10 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
   // Airbnb path segments use "--" as the separator (e.g. "Paris--France"),
   // not URL-encoded punctuation.  encodeURIComponent turns commas into %2C
   // which confuses Airbnb's geocoder (e.g. Paris → Barneville-Carteret).
-  const slug = location
+  const slug = location.trim()
     .replace(/,\s*/g, "--")   // "Paris, France" → "Paris--France"
     .replace(/\s+/g, "-");    // remaining spaces → single dash
-  const searchUrl = prepared ? new URL(prepared.url) : new URL(`${BASE_URL}/s/${encodeURIComponent(slug)}/homes`);
+  let searchUrl = prepared ? new URL(prepared.url) : new URL(`${airbnb.baseUrl}/s/${encodeURIComponent(slug)}/homes`);
 
   const adults_int = parseInt(adults.toString());
   const children_int = parseInt(children.toString());
@@ -590,8 +388,9 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
     // Geocode and add bounding box to fix broken server-side geocoding.
     // Skipped when placeId is supplied (Airbnb's place lookup is reliable for those)
     // or when DISABLE_GEOCODING=true (user opt-out from third-party calls).
-    if (!placeId && !DISABLE_GEOCODING) {
-      const coords = await geocodeLocation(location);
+    const explicitBounds = getExplicitBounds(params);
+    if (explicitBounds || (!placeId && !DISABLE_GEOCODING)) {
+      const coords = explicitBounds ?? await geocodeLocation(location.trim());
       if (coords) {
         searchUrl.searchParams.append("ne_lat", coords.ne_lat);
         searchUrl.searchParams.append("ne_lng", coords.ne_lng);
@@ -625,9 +424,8 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
     if (minBeds !== undefined) searchUrl.searchParams.append("min_beds", minBeds.toString());
     if (minBathrooms !== undefined) searchUrl.searchParams.append("min_bathrooms", minBathrooms.toString());
 
-    for (const amenity of new Set<string>(amenities ?? [])) {
-      searchUrl.searchParams.append("amenities[]", AMENITY_IDS[amenity]);
-    }
+    applyAmenityFilters(searchUrl, amenities);
+    applyExtraSearchFilters(searchUrl, params);
 
     // Keep the public parameter name, but send Airbnb's room-type filter.
     if (propertyType !== undefined) {
@@ -640,23 +438,6 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
       searchUrl.searchParams.append("cursor", cursor);
     }
 
-  }
-
-  // Check if path is allowed by robots.txt
-  const path = searchUrl.pathname + searchUrl.search;
-  if (!ignoreRobotsText && !isPathAllowed(path)) {
-    log('warn', 'Search blocked by robots.txt', { path, url: searchUrl.toString() });
-    return {
-      content: [{
-        type: "text",
-        text: JSON.stringify({
-          error: robotsErrorMessage,
-          url: searchUrl.toString(),
-          suggestion: "Consider enabling 'ignore_robots_txt' in extension settings if needed for testing"
-        }, null, 2)
-      }],
-      isError: true
-    };
   }
 
   const allowSearchResultSchema: Record<string, any> = {
@@ -710,26 +491,27 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
 
   try {
     log('info', 'Performing Airbnb search', { location, checkin, checkout, adults, children });
-    
-    const html = await fetchHtmlWithUserAgent(searchUrl.toString(), prepared?.timeoutMs);
-    const $ = cheerio.load(html);
-    
+
+    const page = await airbnb.fetchPage(searchUrl, { timeoutMs: prepared?.timeoutMs, ignoreRobotsTxt: ignoreRobotsText });
+    searchUrl = new URL(page.url);
+    const $ = cheerio.load(page.html);
+
     let staysSearchResults: any = {};
     let scriptContent = '';
-    
+
     try {
       const scriptElement = $("#data-deferred-state-0").first();
       if (scriptElement.length === 0) {
         throw new Error("Could not find data script element - page structure may have changed");
       }
-      
+
       scriptContent = $(scriptElement).text();
       if (!scriptContent) {
         throw new Error("Data script element is empty");
       }
-      
+
       const clientData = JSON.parse(scriptContent);
-      const results = clientData.niobeClientData[0][1].data.presentation.staysSearch.results;
+      const results = findSearchResults(clientData);
       let resolvedCurrency: string | null = null;
       try {
         resolvedCurrency = resolveCurrency(JSON.parse($("#data-injector-instances").text()));
@@ -740,15 +522,23 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
         currency: resolvedCurrency, requestedCurrency: currency, checkin, checkout
       }));
       const ratings = results.searchResults.map((result: any) => extractRating(result));
+      const enrichment = results.searchResults.map((result: any) => ({
+        ...extractSearchPhotos(result),
+        priceBreakdown: extractPriceBreakdown(result),
+        badgeType: extractBadgeType(result),
+        amenityMatch: describeAmenityMatch(result, amenities),
+      }));
       cleanObject(results);
-      
+
       const searchResults = results.searchResults
           .map((result: any) => flattenArraysInObject(pickBySchema(result, allowSearchResultSchema)))
-          .map((result: any, index: number) => {
-            const id = atob(result.demandStayListing.id).split(":")[1];
+          .flatMap((result: any, index: number) => {
+            const id = decodeListingId(result.demandStayListing?.id);
+            // A malformed card must not invalidate every usable listing on the page.
+            if (!id) return [];
             const quote = pricing[index];
             const availability = describeAvailability(quote, { checkin, checkout, dateFlexibilityDays });
-            const listingUrl = new URL(`${BASE_URL}/rooms/${id}`);
+            const listingUrl = new URL(`/rooms/${id}`, searchUrl.origin);
             if (quote.checkin && quote.checkout) {
               listingUrl.searchParams.set("check_in", quote.checkin);
               listingUrl.searchParams.set("check_out", quote.checkout);
@@ -757,7 +547,7 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
               listingUrl.searchParams.set(name, count.toString());
             }
             if (quote.currency) listingUrl.searchParams.set("currency", quote.currency);
-            return {id, url: listingUrl.toString(), ...result, ...ratings[index], pricing: quote, availability }
+            return [{ ...result, id, url: listingUrl.toString(), ...ratings[index], ...enrichment[index], pricing: quote, availability }];
           });
       const available = filterByAvailability(searchResults, checkin !== undefined && checkout !== undefined, params.discoverPartialStays === true || prepared?.includePartialStays === true);
       const rated = filterByRating(available.searchResults as any[], params);
@@ -771,11 +561,12 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
           partialStayResults: budgeted.searchResults.filter((row: any) => row.availability.matchType === "partial_stay").length,
         },
         paginationInfo: results.paginationInfo,
+        parseDiagnostics: { skippedMalformedListings: results.searchResults.length - searchResults.length, scope: "initial_page" },
         retrievedAt: new Date().toISOString()
       }
-      
-      log('info', 'Search completed successfully', { 
-        resultCount: staysSearchResults.searchResults?.length || 0 
+
+      log('info', 'Search completed successfully', {
+        resultCount: staysSearchResults.searchResults?.length || 0
       });
     } catch (parseError) {
       let parsedRaw: any = null;
@@ -788,7 +579,7 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
         diagnosis,
         url: searchUrl.toString()
       });
-      
+
       return {
         content: [{
           type: "text",
@@ -804,7 +595,7 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
     }
 
     if (!prepared && params.targetResults !== undefined) {
-      staysSearchResults = await paginateSearch(staysSearchResults, searchUrl, params, async (url, timeoutMs) => {
+      staysSearchResults = await paginateSearch(staysSearchResults, searchUrl, { targetResults: params.targetResults, maxPages: params.maxPages }, async (url, timeoutMs) => {
         const result = await handleAirbnbSearch(params, { url, timeoutMs });
         const page = JSON.parse(result.content[0].text);
         if (result.isError) throw new Error(page.error ?? "Pagination search failed");
@@ -828,7 +619,10 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
       });
     }
 
-    if (!prepared) staysSearchResults = { ...staysSearchResults, ...sortSearchResults(staysSearchResults.searchResults, params) };
+    if (!prepared) {
+      staysSearchResults = { ...staysSearchResults, ...sortSearchResults(staysSearchResults.searchResults, params) };
+      if (params.compact !== false) staysSearchResults = compactSearchOutput(staysSearchResults, searchUrl.origin);
+    }
 
     return {
       content: [{
@@ -845,12 +639,13 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
       error: error instanceof Error ? error.message : String(error),
       url: searchUrl.toString()
     });
-    
+
     return {
       content: [{
         type: "text",
         text: JSON.stringify({
           error: error instanceof Error ? error.message : String(error),
+          ...(error instanceof AirbnbNetworkError ? { code: error.code, status: error.status, retryAfterMs: error.retryAfterMs } : {}),
           searchUrl: searchUrl.toString(),
           timestamp: new Date().toISOString()
         }, null, 2)
@@ -862,29 +657,18 @@ async function handleAirbnbSearch(params: any, prepared?: { url: URL; timeoutMs:
 
 async function handleAirbnbListingDetails(params: any) {
   let context: ReturnType<typeof normalizeListingInput>;
-  try { context = normalizeListingInput(params); }
+  try {
+    if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("Listing arguments must be an object");
+    if (params.ignoreRobotsText !== undefined && typeof params.ignoreRobotsText !== "boolean") throw new Error("ignoreRobotsText must be a boolean");
+    context = normalizeListingInput(params);
+  }
   catch (error) { throw new McpError(ErrorCode.InvalidParams, error instanceof Error ? error.message : String(error)); }
-  const { id, listingUrl, checkin, checkout } = context;
+  const { id, checkin, checkout } = context;
+  let listingUrl = context.listingUrl;
   const ignoreRobotsText = params.ignoreRobotsText ?? false;
 
-  // Check if path is allowed by robots.txt
-  const path = listingUrl.pathname + listingUrl.search;
-  if (!ignoreRobotsText && !isPathAllowed(path)) {
-    log('warn', 'Listing details blocked by robots.txt', { path, url: listingUrl.toString() });
-    return {
-      content: [{
-        type: "text",
-        text: JSON.stringify({
-          error: robotsErrorMessage,
-          url: listingUrl.toString(),
-          suggestion: "Consider enabling 'ignore_robots_txt' in extension settings if needed for testing"
-        }, null, 2)
-      }],
-      isError: true
-    };
-  }
-
   const allowSectionSchema: Record<string, any> = {
+    "REVIEWS_DEFAULT": reviewAggregateSchema,
     "LOCATION_DEFAULT": {
       lat: true,
       lng: true,
@@ -893,16 +677,25 @@ async function handleAirbnbListingDetails(params: any) {
     },
     "POLICIES_DEFAULT": {
       title: true,
+      houseRulesTitle: true,
+      houseRules: {
+        title: true,
+        subtitle: true
+      },
       houseRulesSections: {
         title: true,
         items : {
-          title: true
+          title: true,
+          subtitle: true
         }
       }
     },
     "HIGHLIGHTS_DEFAULT": {
       highlights: {
-        title: true
+        title: true,
+        subtitle: true,
+        headline: true,
+        body: true
       }
     },
     "DESCRIPTION_DEFAULT": {
@@ -924,32 +717,35 @@ async function handleAirbnbListingDetails(params: any) {
 
   try {
     log('info', 'Fetching listing details', { id, checkin, checkout });
-    
-    const html = await fetchHtmlWithUserAgent(listingUrl.toString());
+
+    const page = await airbnb.fetchPage(listingUrl, { ignoreRobotsTxt: ignoreRobotsText });
+    listingUrl = new URL(page.url);
+    context.listingUrl = listingUrl;
+    const html = page.html;
     const $ = cheerio.load(html);
-    
+
     // Always an array. A consumer doing details.find(...) should never meet an object.
     let details: any[] = [];
     let listing: ReturnType<typeof extractListing> | undefined;
     let scriptContent = '';
-    
+
     try {
       const scriptElement = $("#data-deferred-state-0").first();
       if (scriptElement.length === 0) {
         throw new Error("Could not find data script element - page structure may have changed");
       }
-      
+
       scriptContent = $(scriptElement).text();
       if (!scriptContent) {
         throw new Error("Data script element is empty");
       }
-      
+
       const clientData = JSON.parse(scriptContent);
-      const sections = listingSections(clientData);
-      if (!sections.length && !findPdpPresentation(clientData)) throw new Error("No listing details found in page data");
+      const sections = listingSections(clientData, id);
+      if (!sections.length && !findPdpPresentation(clientData, id)) throw new Error("No listing details found in page data");
       listing = extractListing(clientData, html, context);
       sections.forEach((section: any) => cleanObject(section));
-      
+
       let extracted: any[] = sections
         .filter((section: any) => allowSectionSchema.hasOwnProperty(section.sectionId))
         .map((section: any) => {
@@ -959,48 +755,8 @@ async function handleAirbnbListingDetails(params: any) {
           }
         });
 
-      // Fill in the sections Airbnb now renders client-side.
-      //
-      // Substitute only when the content key this section exists to carry is actually
-      // absent. Counting keys would be fragile in the direction that loses data: if
-      // Airbnb ever adds one placeholder key to a stub, a count-based test would decide
-      // the section was populated and silently discard the recovered content.
-      const pdp = findPdpPresentation(clientData);
-      const recovered: string[] = [];
-      if (pdp) {
-        const fromPdp: Record<string, { value: any | null; contentKey: string }> = {
-          AMENITIES_DEFAULT: { value: extractAmenities(pdp), contentKey: "seeAllAmenitiesGroups" },
-          HIGHLIGHTS_DEFAULT: { value: extractHighlights(pdp), contentKey: "highlights" },
-        };
-
-        extracted = extracted.map((section: any) => {
-          const replacement = fromPdp[section.id];
-          if (replacement?.value && !section[replacement.contentKey]) {
-            recovered.push(section.id);
-            // Merge onto the section rather than replacing it. A stub can be partial —
-            // carrying a title while missing the content — and rebuilding from `id`
-            // alone would throw away whatever the section tree did manage to supply.
-            return { ...section, ...flattenArraysInObject(keyAmenityGroups(replacement.value)) };
-          }
-          return section;
-        });
-
-        // Also cover the case where the stub is dropped from the section list entirely.
-        for (const [sectionId, replacement] of Object.entries(fromPdp)) {
-          if (replacement.value && !extracted.some((s: any) => s.id === sectionId)) {
-            recovered.push(sectionId);
-            extracted.push({ id: sectionId, ...flattenArraysInObject(keyAmenityGroups(replacement.value)) });
-          }
-        }
-      }
-
-      details = extracted;
-
-      log('info', 'Listing details fetched successfully', {
-        id,
-        sectionsFound: extracted.length,
-        recoveredFromPdpPresentation: recovered.length ? recovered : undefined
-      });
+      details = recoverListingDetails(clientData, extracted, id);
+      log('info', 'Listing details fetched successfully', { id, sectionsFound: details.length });
     } catch (parseError) {
       let parsedRaw: any = null;
       try { parsedRaw = JSON.parse(scriptContent); } catch (_) {}
@@ -1013,7 +769,7 @@ async function handleAirbnbListingDetails(params: any) {
         id,
         url: listingUrl.toString()
       });
-      
+
       return {
         content: [{
           type: "text",
@@ -1029,7 +785,9 @@ async function handleAirbnbListingDetails(params: any) {
     }
 
     if (listing && checkin && checkout) {
-      const datedBooking = await fetchDatedBooking(html, context, path => ignoreRobotsText || isPathAllowed(path));
+      const datedBooking = await fetchDatedBooking(html, context,
+        (url, timeoutMs) => airbnb.isAllowed(url, { timeoutMs, ignoreRobotsTxt: ignoreRobotsText }),
+        (url, headers, timeoutMs) => airbnb.fetchText(url, { headers, timeoutMs, ignoreRobotsTxt: ignoreRobotsText }));
       listing = { ...listing, booking: { ...listing.booking, ...datedBooking } };
       listing.coverage.note = "Public listing details plus a dated booking lookup. Check booking.quoteStatus and datesVerified before quoting availability. Full review history, calendar and cancellation terms are not included.";
     }
@@ -1053,12 +811,13 @@ async function handleAirbnbListingDetails(params: any) {
       id,
       url: listingUrl.toString()
     });
-    
+
     return {
       content: [{
         type: "text",
         text: JSON.stringify({
           error: error instanceof Error ? error.message : String(error),
+          ...(error instanceof AirbnbNetworkError ? { code: error.code, status: error.status, retryAfterMs: error.retryAfterMs } : {}),
           listingUrl: listingUrl.toString(),
           timestamp: new Date().toISOString()
         }, null, 2)
@@ -1068,24 +827,11 @@ async function handleAirbnbListingDetails(params: any) {
   }
 }
 
-// Server setup
-const server = new Server(
-  {
-    name: "airbnb",
-    version: VERSION,
-  },
-  {
-    capabilities: {
-      tools: {},
-    },
-  },
-);
-
-// Enhanced logging for DXT
+// Keep diagnostics off the MCP protocol stream.
 function log(level: 'info' | 'warn' | 'error', message: string, data?: any) {
   const timestamp = new Date().toISOString();
   const logMessage = `[${timestamp}] [${level.toUpperCase()}] ${message}`;
-  
+
   if (data) {
     console.error(`${logMessage}:`, JSON.stringify(data, null, 2));
   } else {
@@ -1093,140 +839,159 @@ function log(level: 'info' | 'warn' | 'error', message: string, data?: any) {
   }
 }
 
+// One protocol server per HTTP request; the network/geocoding clients above are shared.
+function createServer(): Server {
+  const server = new Server(
+    {
+      name: "airbnb",
+      version: VERSION,
+    },
+    {
+      capabilities: {
+        tools: {},
+      },
+    },
+  );
+
+  // Set up request handlers
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: AIRBNB_TOOLS,
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const startTime = Date.now();
+
+    try {
+      // Validate request parameters
+      if (!request.params.name) {
+        throw new McpError(ErrorCode.InvalidParams, "Tool name is required");
+      }
+
+      if (!request.params.arguments && request.params.name !== "airbnb_list_amenities") {
+        throw new McpError(ErrorCode.InvalidParams, "Tool arguments are required");
+      }
+
+      log('info', 'Tool call received', {
+        tool: request.params.name,
+        arguments: request.params.arguments
+      });
+
+      let result;
+      switch (request.params.name) {
+        case "airbnb_list_amenities": {
+          if (Object.keys(request.params.arguments ?? {}).length > 0) {
+            throw new McpError(ErrorCode.InvalidParams, "airbnb_list_amenities takes no arguments");
+          }
+          result = {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                amenities: Object.entries(AMENITIES).map(([name, { label, description }]) => ({ name, label, description })),
+                usage: "Pass amenity names in airbnb_search's amenities array. All selected amenities are requested together, but Airbnb can relax filters; inspect each result's amenityMatch. Not reported relaxed does not prove an amenity is present. Use airbnb_listing_details to check a property's amenities and access conditions."
+              }, null, 2)
+            }],
+            isError: false
+          };
+          break;
+        }
+
+        case "airbnb_search": {
+          result = await handleAirbnbSearch(request.params.arguments);
+          break;
+        }
+
+        case "airbnb_listing_reviews": {
+          let context: ReturnType<typeof normalizeReviewInput>;
+          try { context = normalizeReviewInput(request.params.arguments); }
+          catch (error) { throw new McpError(ErrorCode.InvalidParams, error instanceof Error ? error.message : String(error)); }
+          const reviews = await fetchReviews(context, airbnb);
+          result = { content: [{ type: "text", text: JSON.stringify(reviews, null, 2) }], isError: reviews.status !== "ok" };
+          break;
+        }
+
+        case "airbnb_listing_details": {
+          result = await handleAirbnbListingDetails(request.params.arguments);
+          break;
+        }
+
+        default:
+          throw new McpError(
+            ErrorCode.MethodNotFound,
+            `Unknown tool: ${request.params.name}`
+          );
+      }
+
+      const duration = Date.now() - startTime;
+      log('info', 'Tool call completed', {
+        tool: request.params.name,
+        duration: `${duration}ms`,
+        success: !result.isError
+      });
+
+      return result;
+    } catch (error) {
+      const duration = Date.now() - startTime;
+      log('error', 'Tool call failed', {
+        tool: request.params.name,
+        duration: `${duration}ms`,
+        error: error instanceof Error ? error.message : String(error)
+      });
+
+      if (error instanceof McpError) {
+        throw error;
+      }
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            error: error instanceof Error ? error.message : String(error),
+            timestamp: new Date().toISOString()
+          }, null, 2)
+        }],
+        isError: true
+      };
+    }
+  });
+
+  return server;
+}
+
 log('info', 'Airbnb MCP Server starting', {
   version: VERSION,
   ignoreRobotsTxt: IGNORE_ROBOTS_TXT,
   disableGeocoding: DISABLE_GEOCODING,
+  baseUrl: airbnb.baseUrl,
   nodeVersion: process.version,
   platform: process.platform
 });
 
-// Set up request handlers
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: AIRBNB_TOOLS,
-}));
-
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const startTime = Date.now();
-  
-  try {
-    // Validate request parameters
-    if (!request.params.name) {
-      throw new McpError(ErrorCode.InvalidParams, "Tool name is required");
-    }
-    
-    if (!request.params.arguments && request.params.name !== "airbnb_list_amenities") {
-      throw new McpError(ErrorCode.InvalidParams, "Tool arguments are required");
-    }
-    
-    log('info', 'Tool call received', { 
-      tool: request.params.name,
-      arguments: request.params.arguments 
-    });
-    
-    // Ensure robots.txt is loaded
-    if (request.params.name !== "airbnb_list_amenities" && !robotsTxtContent && !IGNORE_ROBOTS_TXT) {
-      await fetchRobotsTxt();
-    }
-
-    let result;
-    switch (request.params.name) {
-      case "airbnb_list_amenities": {
-        if (Object.keys(request.params.arguments ?? {}).length > 0) {
-          throw new McpError(ErrorCode.InvalidParams, "airbnb_list_amenities takes no arguments");
-        }
-        result = {
-          content: [{
-            type: "text",
-            text: JSON.stringify({
-              amenities: Object.entries(AMENITIES).map(([name, { label, description }]) => ({ name, label, description })),
-              usage: "Pass amenity names in airbnb_search's amenities array. All selected amenities are requested together. Use airbnb_listing_details to check a property's amenities and access conditions."
-            }, null, 2)
-          }],
-          isError: false
-        };
-        break;
-      }
-
-      case "airbnb_search": {
-        result = await handleAirbnbSearch(request.params.arguments);
-        break;
-      }
-
-      case "airbnb_listing_details": {
-        result = await handleAirbnbListingDetails(request.params.arguments);
-        break;
-      }
-
-      default:
-        throw new McpError(
-          ErrorCode.MethodNotFound,
-          `Unknown tool: ${request.params.name}`
-        );
-    }
-    
-    const duration = Date.now() - startTime;
-    log('info', 'Tool call completed', { 
-      tool: request.params.name, 
-      duration: `${duration}ms`,
-      success: !result.isError 
-    });
-    
-    return result;
-  } catch (error) {
-    const duration = Date.now() - startTime;
-    log('error', 'Tool call failed', {
-      tool: request.params.name,
-      duration: `${duration}ms`,
-      error: error instanceof Error ? error.message : String(error)
-    });
-    
-    if (error instanceof McpError) {
-      throw error;
-    }
-    
-    return {
-      content: [{
-        type: "text",
-        text: JSON.stringify({
-          error: error instanceof Error ? error.message : String(error),
-          timestamp: new Date().toISOString()
-        }, null, 2)
-      }],
-      isError: true
-    };
-  }
-});
-
 async function runServer() {
-  try {
-    // Load robots.txt when a network-backed tool is called, so discovery works offline.
-    
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
-    
-    log('info', 'Airbnb MCP Server running on stdio', {
-      version: VERSION,
-      robotsRespected: !IGNORE_ROBOTS_TXT
-    });
-    
-    // Graceful shutdown handling
-    process.on('SIGINT', () => {
-      log('info', 'Received SIGINT, shutting down gracefully');
-      process.exit(0);
-    });
-    
-    process.on('SIGTERM', () => {
-      log('info', 'Received SIGTERM, shutting down gracefully');
-      process.exit(0);
-    });
-    
-  } catch (error) {
-    log('error', 'Failed to start server', {
-      error: error instanceof Error ? error.message : String(error)
-    });
-    process.exit(1);
+  const mode = process.env.MCP_TRANSPORT ?? "stdio";
+  let close: () => Promise<void>;
+  if (mode === "http") {
+    const http = await startHttpServer({ createServer, log });
+    close = http.close;
+    log('info', 'Airbnb MCP Server running over HTTP', { host: http.host, port: http.port, version: VERSION });
+  } else if (mode === "stdio") {
+    const server = createServer();
+    await server.connect(new StdioServerTransport());
+    close = () => server.close();
+    log('info', 'Airbnb MCP Server running on stdio', { version: VERSION, robotsRespected: !IGNORE_ROBOTS_TXT });
+  } else {
+    throw new Error("MCP_TRANSPORT must be stdio or http");
   }
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void close().then(() => process.exit(0)).catch(error => {
+      log('error', 'Server shutdown failed', { error: error instanceof Error ? error.message : String(error) });
+      process.exit(1);
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 runServer().catch((error) => {

@@ -1,6 +1,11 @@
 import * as cheerio from "cheerio";
 import { dateNights, extractPricing, resolveCurrency } from "./pricing.js";
-import { findPdpPresentation, pickBySchema } from "./util.js";
+import {
+  extractCancellationPolicies, extractHostInfo, extractLocationCoordinate, extractMediaTour,
+  findBookingPrefetchData, findListingNode, findListingSectionData, findNodeLocation,
+  localizedString, pickBySchema
+} from "./util.js";
+import { extractDescription, extractReviewAggregates, mergeRecoveredFields } from "./listing-recovery.js";
 
 // Only extract an ID from a recognized Airbnb host. Fetches always use airbnb.com.
 const AIRBNB_DOMAINS = new Set("com ca co.uk com.au co.nz co.in ie fr de es it pt nl be at ch dk no se fi is pl cz hu gr com.br mx cl com.ar co.cr com.co co.ve com.pe co.kr jp cn com.hk com.tw com.sg com.my co.id com.ph co.th co.za ae ru com.tr".split(" ").map(s => `airbnb.${s}`));
@@ -50,12 +55,8 @@ export function normalizeListingInput(params: Record<string, any>) {
     adults: guests.adults, children: guests.children, infants: guests.infants, pets: guests.pets };
 }
 
-export function listingSections(clientData: any): any[] {
-  for (const entry of clientData?.niobeClientData ?? []) {
-    const sections = entry?.[1]?.data?.presentation?.stayProductDetailPage?.sections?.sections;
-    if (Array.isArray(sections)) return sections;
-  }
-  return [];
+export function listingSections(clientData: any, listingId?: string): any[] {
+  return findListingSectionData(clientData, listingId, data => Array.isArray(data.sections))?.sections ?? [];
 }
 
 // Convert Airbnb's localized text wrappers and HTML to readable text, retaining
@@ -68,8 +69,8 @@ export function publicContent(value: any): any {
   }
   if (Array.isArray(value)) return value.map(publicContent);
   if (!value || typeof value !== "object") return value;
-  if (value.localizedStringWithTranslationPreference !== undefined || value.localizedString !== undefined) {
-    return publicContent(value.localizedStringWithTranslationPreference ?? value.localizedString);
+  if (value.localizedStringWithTranslationPreference !== undefined || value.localizedString !== undefined || value.localizedContent !== undefined) {
+    return publicContent(value.localizedStringWithTranslationPreference ?? value.localizedString ?? value.localizedContent);
   }
   if (value.__typename === "PdpUGCText") return publicContent(value.content);
   if (value.__typename === "LocalizedText") return publicContent(value.text);
@@ -81,33 +82,69 @@ export function publicContent(value: any): any {
 const select = (value: any, schema: Record<string, any>) => value ? publicContent(pickBySchema(value, schema)) : null;
 
 export function extractListing(clientData: any, html: string, context: ReturnType<typeof normalizeListingInput>) {
-  const pdp = findPdpPresentation(clientData);
-  const listingNode = (clientData?.niobeClientData ?? []).map((entry: any) => entry?.[1]?.data?.node)
-    .find((node: any) => node?.pdpPresentation && node.pdpPresentation === pdp);
-  const sections = listingSections(clientData);
-  const section = (id: string) => sections.find(s => s.sectionId === id)?.section;
+  const listingNode = findListingNode(clientData, context.id, "pdpPresentation");
+  const pdp = listingNode?.pdpPresentation;
+  const sections = listingSections(clientData, context.id);
+  const section = (id: string) => sections.find(s => s?.sectionId === id)?.section;
   const $ = cheerio.load(html);
   let currency: string | null = null;
   try { currency = resolveCurrency(JSON.parse($("#data-injector-instances").text())); } catch { /* not always embedded */ }
-  const title = publicContent(pdp?.title) || section("TITLE_DEFAULT")?.title || $("meta[property='og:title']").attr("content") || null;
-  const description = publicContent(pdp?.descriptions?.longDescriptionHtml ?? pdp?.descriptions?.shortDescriptionHtml ?? section("DESCRIPTION_DEFAULT")?.htmlDescription?.htmlText) ?? null;
+  const title = publicContent(pdp?.title) || publicContent(section("TITLE_DEFAULT")?.title) || $("meta[property='og:title']").attr("content") || null;
+  const description = publicContent(extractDescription(pdp)?.htmlDescription?.htmlText ?? section("DESCRIPTION_DEFAULT")?.htmlDescription?.htmlText) ?? null;
   const amenityGroups = pdp?.amenities?.seeAllAmenitiesGroups ?? section("AMENITIES_DEFAULT")?.seeAllAmenitiesGroups;
-  const amenities = Array.isArray(amenityGroups) ? amenityGroups.map((g: any) => ({
-    title: g.title,
-    amenities: (g.amenities ?? []).map((a: any) => ({ title: a.title, subtitle: publicContent(a.subtitle) ?? null, available: typeof a.available === "boolean" ? a.available : null }))
-  })) : null;
+  const amenities = Array.isArray(amenityGroups) ? amenityGroups.flatMap((g: any) => {
+    if (!g || !Array.isArray(g.amenities)) return [];
+    const items = g.amenities.filter((a: any) => a && localizedString(a.title)).map((a: any) => ({
+      title: publicContent(a.title), subtitle: publicContent(a.subtitle) ?? null,
+      available: typeof a.available === "boolean" ? a.available : null
+    }));
+    return items.length ? [{ title: publicContent(g.title) ?? null, amenities: items }] : [];
+  }) : null;
+  const rawHighlights = Array.isArray(pdp?.highlights) && pdp.highlights.length ? pdp.highlights : section("HIGHLIGHTS_DEFAULT")?.highlights;
+  const highlights = Array.isArray(rawHighlights) ? rawHighlights.flatMap((highlight: any) => {
+    const title = localizedString(highlight?.headline) ?? localizedString(highlight?.title);
+    const subtitle = localizedString(highlight?.body) ?? localizedString(highlight?.subtitle);
+    return title ? [{ title: publicContent(title), ...(subtitle ? { subtitle: publicContent(subtitle) } : {}) }] : [];
+  }) : null;
   const photos = new Map<string, any>();
   const collectPhotos = (value: any) => {
     if (!value || typeof value !== "object") return;
     const uri = value.uri ?? value.baseUrl;
-    if (typeof uri === "string" && /^https:\/\//.test(uri)) photos.set(uri, {
-      url: uri, caption: publicContent(value.caption) ?? null, altText: publicContent(value.altText ?? value.accessibilityLabel) ?? null
-    });
+    if (typeof uri === "string" && /^https:\/\//.test(uri)) {
+      const existing = photos.get(uri);
+      photos.set(uri, {
+        url: uri, caption: publicContent(value.caption?.user ?? value.caption) || existing?.caption || null,
+        altText: publicContent(value.altText ?? value.accessibilityLabel) || existing?.altText || null
+      });
+    }
     for (const child of Object.values(value)) if (child && typeof child === "object") collectPhotos(child);
   };
   collectPhotos(pdp?.mediaTour);
   collectPhotos(pdp?.heroMedia);
+  collectPhotos(pdp?.sleepingArrangements);
+  collectPhotos(pdp?.bathroomsTour);
   collectPhotos(section("PHOTO_TOUR_SCROLLABLE_MODAL")?.mediaItems);
+  const locationSchema = {
+    subtitle: true, title: true, latitude: true, longitude: true, lat: true, lng: true, isExactLocation: true,
+    locationName: true, locationSummary: true, exactAddress: true, previewLocationDetails: true, seeAllLocationDetails: true,
+    verificationDetails: { verifiedHelpHtml: true }
+  };
+  let location = mergeRecoveredFields(select(pdp?.location, locationSchema), select(section("LOCATION_DEFAULT"), locationSchema));
+  const coordinate = extractLocationCoordinate(findNodeLocation(clientData, context.id));
+  const hasCoordinate = (Number.isFinite(location?.lat) && Number.isFinite(location?.lng))
+    || (Number.isFinite(location?.latitude) && Number.isFinite(location?.longitude));
+  if (coordinate && !hasCoordinate) location = { ...location, ...coordinate };
+  const hostSummary = extractHostInfo(pdp);
+  const host = mergeRecoveredFields(select(pdp?.hostInfo, {
+    passportData: { name: true, titleText: true, profilePictureUrl: true, isSuperhost: true, isVerified: true, stats: true },
+    about: true, highlights: { text: true }, responseRateText: true, responseTimeText: true
+  }), hostSummary ? { passportData: hostSummary } : null);
+  const ratings = mergeRecoveredFields(
+    select(pdp?.quality, { listingRatingStats: true, isGuestFavorite: true, isNewListing: true, categoryRatings: true, ratingDistribution: true }),
+    publicContent(extractReviewAggregates(section("REVIEWS_DEFAULT")))
+  );
+  const ruleSchema = { title: true, description: true, groupItems: true, houseRulesSections: true, houseRulesTitle: true, houseRules: true };
+  const houseRules = mergeRecoveredFields(select(pdp?.rules, ruleSchema), select(section("POLICIES_DEFAULT"), ruleSchema));
   const book = section("BOOK_IT_SIDEBAR") ?? section("BOOK_IT_FLOATING_FOOTER");
   const price = book?.structuredDisplayPrice;
   const hasPrice = !!(price?.primaryLine || price?.secondaryLine);
@@ -118,20 +155,14 @@ export function extractListing(clientData: any, html: string, context: ReturnTyp
     personCapacity: pdp?.personCapacity ?? book?.maxGuestCapacity ?? null,
     propertyType: pdp?.sharingConfig?.propertyType ?? null,
     buildingType: typeof listingNode?.propertyType === "string" ? listingNode.propertyType.toLowerCase() : null,
-    highlights: select(pdp, { highlights: { title: true, subtitle: true } })?.highlights ?? null,
+    highlights,
     amenities,
     sleepingArrangements: select(pdp?.sleepingArrangements, { name: true, stops: { name: true, description: true } }),
-    location: select(pdp?.location ?? section("LOCATION_DEFAULT"), {
-      subtitle: true, title: true, latitude: true, longitude: true, lat: true, lng: true, isExactLocation: true,
-      locationName: true, locationSummary: true, exactAddress: true, previewLocationDetails: true, seeAllLocationDetails: true,
-      verificationDetails: { verifiedHelpHtml: true }
-    }),
-    host: select(pdp?.hostInfo, {
-      passportData: { name: true, titleText: true, profilePictureUrl: true, isSuperhost: true, isVerified: true, stats: true },
-      about: true, highlights: { text: true }, responseRateText: true, responseTimeText: true
-    }),
-    ratings: select(pdp?.quality, { listingRatingStats: true, isGuestFavorite: true, isNewListing: true, categoryRatings: true, ratingDistribution: true }),
-    houseRules: select(pdp?.rules ?? section("POLICIES_DEFAULT"), { title: true, description: true, groupItems: true, houseRulesSections: true }),
+    photoTour: publicContent(extractMediaTour(pdp?.mediaTour)),
+    sleepingArrangementsTour: publicContent(extractMediaTour(pdp?.sleepingArrangements)),
+    bathroomsTour: publicContent(extractMediaTour(pdp?.bathroomsTour)),
+    location, host, ratings, houseRules,
+    cancellationPolicies: publicContent(extractCancellationPolicies(findBookingPrefetchData(clientData, context.id))?.cancellationPolicies) ?? null,
     safetyAndProperty: select(pdp?.safetyAndProperty, { title: true, description: true, groupItems: true }),
     accessibility: select(pdp?.accessibilityFeatures, { name: true, stops: true }),
     guestRequirements: select(pdp?.pdpGuestPickerConfig, { guestMaxCount: true, childrenAllowed: true, infantsAllowed: true, childrenAndInfantsWarning: true }),

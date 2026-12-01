@@ -2,6 +2,7 @@ import * as cheerio from "cheerio";
 import fetch from "node-fetch";
 import { dateNights, extractPricing, resolveCurrency } from "./pricing.js";
 import { normalizeListingInput, publicContent } from "./listing.js";
+import { isAirbnbUrl, isQuoteAssetUrl } from "./network.js";
 
 type ListingContext = ReturnType<typeof normalizeListingInput>;
 const OPERATION = "StaysPdpBookItQuery";
@@ -23,13 +24,7 @@ export function quotePageMetadata(html: string) {
     }
   }
   const assetUrl = $("script[src]").toArray().map(script => $(script).attr("src")!)
-    .find(src => {
-      try {
-        const url = new URL(src);
-        return url.origin === "https://a0.muscache.com" && !url.username && !url.password &&
-          /^\/airbnb\/static\/packages\/web\/.+\/PdpPlatformRoute\.[a-zA-Z0-9]+\.js$/.test(url.pathname);
-      } catch { return false; }
-    }) ?? null;
+    .find(isQuoteAssetUrl) ?? null;
   return { apiKey, assetUrl, currency: resolveCurrency(injector) };
 }
 
@@ -44,6 +39,7 @@ export function quoteOperationHash(script: string): string {
 export function quoteRequest(context: ListingContext, currency: string, hash: string) {
   if (dateNights(context.checkin, context.checkout) === null) throw new Error("Dated quotes require a valid checkin and checkout");
   if (!/^[a-f0-9]{64}$/.test(hash) || !/^[A-Z]{3}$/.test(currency)) throw new Error("Invalid quote request metadata");
+  if (!isAirbnbUrl(context.listingUrl)) throw new Error("Airbnb quote origin must use a recognized HTTPS Airbnb website");
   const dateRange = { startDate: context.checkin, endDate: context.checkout };
   const variables = {
     id: Buffer.from(`DemandStayListing:${context.id}`).toString("base64"),
@@ -64,7 +60,8 @@ export function quoteRequest(context: ListingContext, currency: string, hash: st
     selectedGuestOptionId: null, federatedSearchId: null, interactionType: null,
     logEntityPricingViewEvent: false,
   };
-  const url = new URL(`https://www.airbnb.com${API_PATH}/${hash}`);
+  // Use the origin that served the listing after any regional handoff.
+  const url = new URL(`${context.listingUrl.origin}${API_PATH}/${hash}`);
   url.searchParams.set("operationName", OPERATION);
   url.searchParams.set("locale", "en");
   url.searchParams.set("currency", currency);
@@ -180,10 +177,10 @@ export function parseDatedQuote(response: any, context: ListingContext, currency
   };
 }
 
-type TextFetcher = (url: string, headers?: Record<string, string>) => Promise<string>;
-async function fetchQuoteText(url: string, headers: Record<string, string> = {}): Promise<string> {
+type TextFetcher = (url: string, headers?: Record<string, string>, timeoutMs?: number) => Promise<string>;
+async function fetchQuoteText(url: string, headers: Record<string, string> = {}, timeoutMs = 10000): Promise<string> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timeout = setTimeout(() => controller.abort(), Math.min(10000, timeoutMs));
   try {
     const response = await fetch(url, {
       headers: { "User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9", ...headers },
@@ -199,8 +196,9 @@ const operationCache = new Map<string, string>();
 export async function fetchDatedBooking(
   html: string,
   context: ListingContext,
-  isAllowed: (path: string) => boolean,
+  isAllowed: (url: string, timeoutMs?: number) => boolean | Promise<boolean>,
   fetchText: TextFetcher = fetchQuoteText,
+  options: { timeoutMs?: number } = {},
 ) {
   const failure = (quoteStatus: "error" | "blocked", message: string) => ({
     source: "airbnb_dated_quote", quoteStatus, checkedAt: new Date().toISOString(),
@@ -209,19 +207,36 @@ export async function fetchDatedBooking(
     canInstantBook: null, message,
   });
   try {
-    if (!isAllowed(API_PATH)) return failure("blocked", "Dated quote lookup is blocked by robots.txt");
+    const timeoutMs = options.timeoutMs ?? 20000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 60000) throw new Error("Dated quotes require a timeout between 1 and 60000ms");
+    const deadline = Date.now() + timeoutMs;
+    async function withinBudget<T>(work: (remainingMs: number) => T | Promise<T>): Promise<T> {
+      const left = deadline - Date.now();
+      const timeoutError = () => new Error("Airbnb dated quote lookup timed out; price and availability remain unknown");
+      if (left <= 0) throw timeoutError();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          Promise.resolve(work(left)),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeoutError()), left); }),
+        ]);
+      } finally { clearTimeout(timer); }
+    }
+    const operationUrl = new URL(API_PATH, context.listingUrl.origin).href;
+    if (!isAirbnbUrl(operationUrl)) throw new Error("Airbnb quote origin must use a recognized HTTPS Airbnb website");
+    if (!await withinBudget(left => isAllowed(operationUrl, left))) return failure("blocked", "Dated quote lookup is blocked by robots.txt");
     const { apiKey, assetUrl, currency: pageCurrency } = quotePageMetadata(html);
     const currency = context.currency ?? pageCurrency;
     if (!apiKey || !assetUrl || !currency) throw new Error("The public page is missing the metadata needed for a dated quote");
     let hash = operationCache.get(assetUrl);
     if (!hash) {
-      hash = quoteOperationHash(await fetchText(assetUrl));
+      hash = quoteOperationHash(await withinBudget(left => fetchText(assetUrl, undefined, left)));
       if (operationCache.size >= 4) operationCache.clear();
       operationCache.set(assetUrl, hash);
     }
     const url = quoteRequest(context, currency, hash);
-    if (!isAllowed(url.pathname + url.search)) return failure("blocked", "Dated quote lookup is blocked by robots.txt");
-    const text = await fetchText(url.toString(), { "X-Airbnb-API-Key": apiKey, Referer: context.listingUrl.toString() });
+    if (!await withinBudget(left => isAllowed(url.href, left))) return failure("blocked", "Dated quote lookup is blocked by robots.txt");
+    const text = await withinBudget(left => fetchText(url.href, { "X-Airbnb-API-Key": apiKey, Referer: context.listingUrl.toString() }, left));
     return parseDatedQuote(JSON.parse(text), context, currency);
   } catch (error) {
     // Do not discard useful static listing details when this extra request fails.

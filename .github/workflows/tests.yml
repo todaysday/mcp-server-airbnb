@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      live:
+        description: Run one live dated-listing smoke test
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,22 +20,27 @@ concurrency:
 
 jobs:
   offline:
-    name: Offline tests
+    name: Offline tests (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      matrix:
+        node: ['22', '24']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci --ignore-scripts
-      - run: npm run test:offline
+      - run: npm test
+      - run: npm pack --dry-run --ignore-scripts
 
   live:
-    name: Live listing smoke test
+    name: Optional live listing smoke test
+    if: github.event_name == 'workflow_dispatch' && inputs.live
     needs: offline
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -1,0 +1,17 @@
+node_modules
+dist
+.git
+.github
+.env
+.env.*
+.npmrc
+*.key
+*.pem
+*.log
+coverage
+test
+test-*.js
+*.md
+!THIRD_PARTY_NOTICES.md
+!UPSTREAM.md
+.DS_Store

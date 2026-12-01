@@ -1,0 +1,22 @@
+{
+  "_source": "Synthetic guest text; response field paths follow FabioFleitas PR #31 (1df7afda) and Cirilus 6ebbd443. No live response was captured in this environment.",
+  "data": {
+    "presentation": {
+      "stayProductDetailPage": {
+        "reviews": {
+          "metadata": {
+            "reviewsCount": 3,
+            "reviewTags": [
+              { "name": "CLEANLINESS", "localizedName": "Cleanliness", "count": 2, "loggingContext": { "omit": true } },
+              { "name": "LOCATION", "localizedName": "Location", "count": 1 }
+            ]
+          },
+          "reviews": [
+            { "id": "review-101", "rating": 4, "comments": "A <mark>quiet</mark> room.<br>Easy check-in.", "createdAt": "2026-11-20T12:00:00Z", "language": "en", "reviewer": { "firstName": "Alex", "pictureUrl": "https://example.com/not-returned.jpg" }, "responder": { "response": "Thank you!" } },
+            { "id": "review-102", "rating": 5, "comments": "Clean and convenient.", "createdAt": "2026-11-18T15:30:00Z", "language": "fr", "reviewer": { "firstName": "Camille" }, "response": "Welcome back anytime." }
+          ]
+        }
+      }
+    }
+  }
+}

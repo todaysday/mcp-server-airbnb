@@ -162,3 +162,42 @@ test('robots checks prevent the dated lookup, including path-specific rules', as
   assert.equal(specific.quoteStatus, 'blocked');
   assert.match(paths[1], /variables=/);
 });
+
+test('dated quote keeps the resolved regional origin and awaits its robots rules', async () => {
+  const regional = { ...context, listingUrl: new URL(context.listingUrl.href.replace('www.airbnb.com', 'www.airbnb.co.uk')) };
+  const checked = [];
+  const fetched = [];
+  const quote = await fetchDatedBooking(page('regional'), regional, async (url, timeoutMs) => {
+    checked.push(url);
+    assert.ok(timeoutMs > 0 && timeoutMs <= 20000);
+    assert.equal(new URL(url).origin, 'https://www.airbnb.co.uk');
+    return true;
+  }, async (url, headers, timeoutMs) => {
+    fetched.push(url);
+    assert.ok(timeoutMs > 0 && timeoutMs <= 20000);
+    if (url.endsWith('.js')) return script;
+    assert.equal(new URL(url).origin, 'https://www.airbnb.co.uk');
+    assert.equal(new URL(headers.Referer).origin, 'https://www.airbnb.co.uk');
+    return JSON.stringify(cases.available);
+  });
+  assert.equal(quote.quoteStatus, 'checked');
+  assert.equal(quote.pricing.stayTotal, 907.93);
+  assert.equal(checked.length, 2);
+  assert.equal(fetched.length, 2);
+  const blocked = await fetchDatedBooking(page('regional-blocked'), regional, async () => false, async () => assert.fail('An asynchronous robots denial must stop all fetches'));
+  assert.equal(blocked.quoteStatus, 'blocked');
+  assert.throws(() => quoteRequest({ ...regional, listingUrl: new URL('https://airbnb.com.attacker.test/rooms/53610715') }, 'USD', hash), /recognized HTTPS/);
+});
+
+test('dated lookup shares one timeout across assets and quote rather than resetting it', async () => {
+  const started = Date.now();
+  const quote = await fetchDatedBooking(page('deadline'), context, async () => true, async url => {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    return url.endsWith('.js') ? script : JSON.stringify(cases.available);
+  }, { timeoutMs: 45 });
+  assert.equal(quote.quoteStatus, 'error');
+  assert.equal(quote.available, null);
+  assert.equal(quote.pricing, null);
+  assert.match(quote.message, /timed out/);
+  assert.ok(Date.now() - started < 250);
+});

@@ -1,11 +1,11 @@
 {
   "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/refs/heads/main/schemas/mcpb-manifest-v0.3.schema.json",
   "manifest_version": "0.3",
-  "name": "airbnb-search",
-  "display_name": "Airbnb Search & Listings",
-  "version": "0.3.0",
-  "description": "Search Airbnb listings with advanced filtering and get detailed property information",
-  "long_description": "A comprehensive MCP Bundle for searching Airbnb listings with various filters including location, dates, guest count, price range, and more. Get detailed information about specific properties including amenities, policies, location details, and highlights. Respects robots.txt by default with option to override for testing purposes.",
+  "name": "airbnb-community",
+  "display_name": "Airbnb Community — todaysday",
+  "version": "0.4.0",
+  "description": "Airbnb MCP community fork with dated pricing, rich listing details and resilient regional requests",
+  "long_description": "Community integration based on Gerin, with Travis listing recovery, precise dated quotes, richer filters, compact results and bounded regional networking. See UPSTREAM.md for source attribution and integration decisions.",
   "author": {
     "name": "OpenBnB",
     "email": "aniket@openbnb.org",
@@ -13,11 +13,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/openbnb-org/mcp-server-airbnb"
+    "url": "https://github.com/todaysday/mcp-server-airbnb"
   },
-  "homepage": "https://github.com/openbnb-org/mcp-server-airbnb",
-  "documentation": "https://github.com/openbnb-org/mcp-server-airbnb#readme",
-  "support": "https://github.com/openbnb-org/mcp-server-airbnb/issues",
+  "homepage": "https://github.com/todaysday/mcp-server-airbnb",
+  "documentation": "https://github.com/todaysday/mcp-server-airbnb#readme",
+  "support": "https://github.com/todaysday/mcp-server-airbnb",
   "license": "MIT",
   "keywords": [
     "airbnb",
@@ -35,18 +35,23 @@
       "env": {
         "NODE_ENV": "production",
         "IGNORE_ROBOTS_TXT": "${user_config.ignore_robots_txt}",
-        "DISABLE_GEOCODING": "${user_config.disable_geocoding}"
+        "DISABLE_GEOCODING": "${user_config.disable_geocoding}",
+        "AIRBNB_BASE_URL": "${user_config.airbnb_base_url}"
       }
     }
   },
   "tools": [
     {
       "name": "airbnb_search",
-      "description": "Search for Airbnb listings with room/building types, dates and guests, plus local rating, review-count and total-stay budget filters. Optional automatic pagination seeks a target number of matches. Optional partial-stay discovery adds clearly labeled shorter stays. Sort fetched results by price, rating, review count or nights covered."
+      "description": "Search with dated prices, room/building types, amenities and accessibility, host filters, local budget/rating filters, pagination, partial stays and sorting. Compact results preserve quoted dates and disclose relaxed amenity filters."
     },
     {
       "name": "airbnb_listing_details",
       "description": "Get public details from an Airbnb listing URL or ID, plus live availability, a dated price quote and any cancellation summary when check-in and check-out dates are supplied."
+    },
+    {
+      "name": "airbnb_listing_reviews",
+      "description": "Fetch one bounded page of public listing reviews with rating, text and optional search/sort filters. Experimental dynamic metadata discovery; no automatic full-history download."
     },
     {
       "name": "airbnb_list_amenities",
@@ -63,7 +68,7 @@
       "linux"
     ],
     "runtimes": {
-      "node": ">=18.0.0"
+      "node": ">=22.0.0"
     }
   },
   "user_config": {
@@ -77,8 +82,15 @@
     "disable_geocoding": {
       "type": "boolean",
       "title": "Disable third-party geocoding",
-      "description": "Skip the Photon/Nominatim geocoding step and let Airbnb resolve location strings on its own. Eliminates third-party outbound calls but causes non-US searches (e.g. 'Paris, France') to return wrong results.",
+      "description": "Skip Photon/Nominatim and let Airbnb resolve location strings. Explicit bounding-box coordinates or placeId also avoid geocoding requests.",
       "default": false,
+      "required": false
+    },
+    "airbnb_base_url": {
+      "type": "string",
+      "title": "Airbnb website",
+      "description": "Recognized HTTPS Airbnb regional website. Country handoffs are followed automatically.",
+      "default": "https://www.airbnb.com",
       "required": false
     }
   }

@@ -1,7 +1,7 @@
 {
-  "name": "@openbnb/mcp-server-airbnb",
-  "version": "0.3.0",
-  "description": "MCP server for Airbnb search and listing details",
+  "name": "@todaysday/mcp-server-airbnb",
+  "version": "0.4.0",
+  "description": "Airbnb MCP community fork with dated pricing, rich listing details and resilient regional requests",
   "license": "MIT",
   "type": "module",
   "author": "OpenBnB (https://openbnb.org)",
@@ -19,7 +19,11 @@
   "files": [
     "dist",
     "sync-version.js",
-    "!dist/*.mcpb"
+    "manifest.json",
+    "UPSTREAM.md",
+    "!dist/*.mcpb",
+    "THIRD_PARTY_NOTICES.md",
+    "VALIDATION.md"
   ],
   "scripts": {
     "build": "node sync-version.js && tsc && shx chmod +x dist/*.js",
@@ -27,9 +31,9 @@
     "prepare": "npm run build",
     "version": "node sync-version.js && git add manifest.json",
     "pretest": "npm run build",
-    "test": "node --test test-availability.js test-pricing.js test-filters.js test-listing.js test-booking.js test-partial-stays.js test-building-types.js test-ratings.js test-pagination.js test-sorting.js test-total-price.js && node test-extension.js && node test-amenities.js",
+    "test": "node --test --test-skip-pattern=^live test-availability.js test-pricing.js test-filters.js test-listing.js test-booking.js test-partial-stays.js test-building-types.js test-ratings.js test-pagination.js test-sorting.js test-total-price.js test-network.js test-search-filters.js test-geocoding.js test-community-mcp.js test-search-photos.js test-http-server.js test-reviews.js test/travis-*.test.mjs",
     "pretest:offline": "npm run build",
-    "test:offline": "node --test --test-skip-pattern=^live test-availability.js test-pricing.js test-filters.js test-listing.js test-booking.js test-partial-stays.js test-building-types.js test-ratings.js test-pagination.js test-sorting.js test-total-price.js",
+    "test:offline": "node --test --test-skip-pattern=^live test-availability.js test-pricing.js test-filters.js test-listing.js test-booking.js test-partial-stays.js test-building-types.js test-ratings.js test-pagination.js test-sorting.js test-total-price.js test-network.js test-search-filters.js test-geocoding.js test-community-mcp.js test-search-photos.js test-http-server.js test-reviews.js test/travis-*.test.mjs",
     "pretest:live": "npm run build",
     "test:live": "node --test test-live.js",
     "test:filters": "npm run build && node --test test-filters.js",
@@ -40,15 +44,27 @@
     "sync-version": "node sync-version.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.1",
-    "cheerio": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "cheerio": "^1.2.0",
     "node-fetch": "^3.3.2",
     "robots-parser": "^3.0.1"
   },
   "devDependencies": {
-    "@types/node": "^22.13.9",
-    "@types/node-fetch": "^2.6.12",
-    "shx": "^0.3.4",
-    "typescript": "^5.8.2"
+    "@types/node": "^22.20.2",
+    "shx": "^0.4.0",
+    "typescript": "^7.0.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/todaysday/mcp-server-airbnb.git"
+  },
+  "homepage": "https://github.com/todaysday/mcp-server-airbnb#readme",
+  "contributors": [
+    "Gerin (https://github.com/gerin98)",
+    "Travis (https://github.com/travisw84)",
+    "todaysday (https://github.com/todaysday)"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
   }
 }
